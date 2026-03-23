@@ -1,7 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { NextRequest, NextResponse } from "next/server";
-
-const client = new Anthropic();
+import { connection } from "next/server";
 
 const DIFFICULTY_GUIDE = {
   easy: "初級：日常的なテーマで、比較的答えやすい問題。",
@@ -18,6 +17,9 @@ const TYPE_GUIDE = {
 };
 
 export async function POST(req: NextRequest) {
+  await connection();
+
+  const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
   const { type, difficulty } = await req.json();
 
   const typeGuide = TYPE_GUIDE[type as keyof typeof TYPE_GUIDE];

@@ -1,9 +1,11 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { NextRequest, NextResponse } from "next/server";
-
-const client = new Anthropic();
+import { connection } from "next/server";
 
 export async function POST(req: NextRequest) {
+  await connection();
+
+  const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
   const { problem, problemType, answer } = await req.json();
 
   const response = await client.messages.create({
