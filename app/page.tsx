@@ -1,26 +1,20 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from "react";
-
-type Screen = "home" | "loading" | "game" | "evaluating" | "feedback";
-type ProblemType = "structuring" | "verbalization" | "random";
-type Difficulty = "easy" | "medium" | "hard";
-
-interface Problem {
-  type: string;
-  problem: string;
-  tip?: string;
-}
-
-interface EvalResult {
-  score: number;
-  modelAnswer: string;
-  strengths: string[];
-  improvements: string[];
-  feedback: string;
-}
-
-const DURATION = 5 * 60;
+import {
+  Screen,
+  GameMode,
+  Difficulty,
+  GeneratedTopic,
+  EvalResult,
+  GameSession,
+  MODE_CONFIG,
+  RoundEntry,
+} from "./types";
+import WhySoGame from "./components/games/WhySoGame";
+import SoWhatGame from "./components/games/SoWhatGame";
+import FiveW1HGame from "./components/games/FiveW1HGame";
+import AbstractionGame from "./components/games/AbstractionGame";
 
 // ---------- small components ----------
 
@@ -42,7 +36,6 @@ function ScoreBadge({ score }: { score: number }) {
         : score >= 4
           ? "bg-amber-100 text-amber-700 border-amber-200"
           : "bg-red-100 text-red-700 border-red-200";
-
   const emoji =
     score >= 8 ? "🎉" : score >= 6 ? "😊" : score >= 4 ? "😐" : "😓";
 
@@ -85,34 +78,45 @@ function Section({
 
 export default function App() {
   const [screen, setScreen] = useState<Screen>("home");
-  const [type, setType] = useState<ProblemType>("random");
+  const [mode, setMode] = useState<GameMode>("why-so");
   const [difficulty, setDifficulty] = useState<Difficulty>("medium");
-  const [problem, setProblem] = useState<Problem | null>(null);
-  const [answer, setAnswer] = useState("");
-  const [timeLeft, setTimeLeft] = useState(DURATION);
+  const [session, setSession] = useState<GameSession | null>(null);
   const [result, setResult] = useState<EvalResult | null>(null);
-  const [showTip, setShowTip] = useState(false);
-  const answerRef = useRef("");
-  const problemRef = useRef<Problem | null>(null);
+  const [apiKey, setApiKey] = useState("");
+  const [apiKeyInput, setApiKeyInput] = useState("");
+
+  // refs for timer access
+  const sessionRef = useRef<GameSession | null>(null);
 
   useEffect(() => {
-    answerRef.current = answer;
-  }, [answer]);
+    sessionRef.current = session;
+  }, [session]);
+
   useEffect(() => {
-    problemRef.current = problem;
-  }, [problem]);
+    const saved = localStorage.getItem("anthropic_api_key");
+    if (saved) {
+      setApiKey(saved);
+    } else {
+      setScreen("apikey");
+    }
+  }, []);
 
   // ---------- timer ----------
   useEffect(() => {
-    if (screen !== "game") return;
+    if (screen !== "game" || !session) return;
     const id = setInterval(() => {
-      setTimeLeft((t) => {
-        if (t <= 1) {
+      setSession((prev) => {
+        if (!prev) return prev;
+        if (prev.timeLeft <= 1) {
           clearInterval(id);
-          doEvaluate(problemRef.current, answerRef.current);
-          return 0;
+          // time expired — submit whatever we have
+          const s = sessionRef.current;
+          if (s) {
+            doEvaluate(s);
+          }
+          return { ...prev, timeLeft: 0 };
         }
-        return t - 1;
+        return { ...prev, timeLeft: prev.timeLeft - 1 };
       });
     }, 1000);
     return () => clearInterval(id);
@@ -121,19 +125,25 @@ export default function App() {
   // ---------- API calls ----------
   const doGenerate = async () => {
     setScreen("loading");
-    setAnswer("");
-    answerRef.current = "";
-    setTimeLeft(DURATION);
-    setShowTip(false);
     try {
       const res = await fetch("/api/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type, difficulty }),
+        body: JSON.stringify({ mode, difficulty, apiKey }),
       });
-      const data: Problem = await res.json();
-      setProblem(data);
-      problemRef.current = data;
+      const data: GeneratedTopic = await res.json();
+      const config = MODE_CONFIG[mode];
+      const newSession: GameSession = {
+        mode,
+        difficulty,
+        topic: data,
+        rounds: [],
+        currentRound: 0,
+        totalRounds: config.totalRounds,
+        timeLeft: config.duration,
+      };
+      setSession(newSession);
+      sessionRef.current = newSession;
       setScreen("game");
     } catch {
       setScreen("home");
@@ -141,17 +151,18 @@ export default function App() {
   };
 
   const doEvaluate = useCallback(
-    async (prob: Problem | null, ans: string) => {
-      if (!prob) return;
+    async (sess: GameSession) => {
       setScreen("evaluating");
       try {
         const res = await fetch("/api/evaluate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            problem: prob.problem,
-            problemType: prob.type,
-            answer: ans || "（未回答）",
+            mode: sess.mode,
+            topic: sess.topic.topic,
+            rounds: sess.rounds,
+            difficulty: sess.difficulty,
+            apiKey,
           }),
         });
         const data: EvalResult = await res.json();
@@ -161,15 +172,49 @@ export default function App() {
         setScreen("home");
       }
     },
-    []
+    [apiKey],
   );
 
-  const handleSubmit = () => doEvaluate(problem, answer);
+  const handleRoundSubmit = (answer: string) => {
+    setSession((prev) => {
+      if (!prev) return prev;
+      const config = MODE_CONFIG[prev.mode];
+      const prompt = config.getPrompt(prev.currentRound, prev.topic);
+      const newRounds: RoundEntry[] = [
+        ...prev.rounds,
+        { prompt, answer },
+      ];
+      const updated = {
+        ...prev,
+        rounds: newRounds,
+        currentRound: prev.currentRound + 1,
+      };
+      sessionRef.current = updated;
+      return updated;
+    });
+  };
 
-  // ---------- derived ----------
+  const handleGameComplete = (answer: string) => {
+    if (!session) return;
+    const config = MODE_CONFIG[session.mode];
+    const prompt = config.getPrompt(session.currentRound, session.topic);
+    const finalSession: GameSession = {
+      ...session,
+      rounds: [...session.rounds, { prompt, answer }],
+    };
+    setSession(finalSession);
+    sessionRef.current = finalSession;
+    doEvaluate(finalSession);
+  };
+
+  // ---------- derived timer values ----------
+  const timeLeft = session?.timeLeft ?? 0;
+  const totalDuration = session
+    ? MODE_CONFIG[session.mode].duration
+    : 300;
   const minutes = Math.floor(timeLeft / 60);
   const seconds = timeLeft % 60;
-  const progress = timeLeft / DURATION;
+  const progress = timeLeft / totalDuration;
   const timerColor =
     timeLeft > 120
       ? "text-emerald-600"
@@ -185,6 +230,64 @@ export default function App() {
 
   // ================== SCREENS ==================
 
+  // ---------- API KEY ----------
+  if (screen === "apikey") {
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-indigo-50 via-white to-violet-50 flex items-center justify-center px-4 py-12">
+        <div className="w-full max-w-md space-y-6">
+          <div className="text-center space-y-2">
+            <div className="text-5xl mb-3">🔑</div>
+            <h1 className="text-2xl font-bold text-gray-900">
+              APIキーを設定
+            </h1>
+            <p className="text-gray-500 text-sm leading-relaxed">
+              Anthropic APIキーを入力してください。
+              <br />
+              キーはこのブラウザにのみ保存されます。
+            </p>
+          </div>
+          <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 space-y-4">
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-2">
+                Anthropic APIキー
+              </label>
+              <input
+                type="password"
+                value={apiKeyInput}
+                onChange={(e) => setApiKeyInput(e.target.value)}
+                placeholder="sk-ant-..."
+                className="w-full px-4 py-3 bg-gray-50 rounded-xl text-sm text-gray-800 border border-gray-200 focus:outline-none focus:ring-2 focus:ring-indigo-400 focus:border-transparent"
+              />
+            </div>
+            <p className="text-xs text-gray-400">
+              <a
+                href="https://console.anthropic.com/settings/api-keys"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-indigo-500 hover:underline"
+              >
+                console.anthropic.com
+              </a>{" "}
+              でAPIキーを取得できます
+            </p>
+          </div>
+          <button
+            onClick={() => {
+              if (!apiKeyInput.trim()) return;
+              localStorage.setItem("anthropic_api_key", apiKeyInput.trim());
+              setApiKey(apiKeyInput.trim());
+              setScreen("home");
+            }}
+            disabled={!apiKeyInput.trim()}
+            className="w-full py-4 bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-200 disabled:text-gray-400 active:scale-95 text-white font-semibold rounded-2xl shadow-md transition-all text-base"
+          >
+            設定して始める →
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (screen === "loading") return <LoadingSpinner label="問題を生成中..." />;
   if (screen === "evaluating") return <LoadingSpinner label="採点中..." />;
 
@@ -196,75 +299,184 @@ export default function App() {
           <div className="text-center space-y-2">
             <div className="text-5xl mb-3">🧠</div>
             <h1 className="text-2xl font-bold text-gray-900">
-              構造化・言語化トレーニング
+              思考力トレーニング
             </h1>
             <p className="text-gray-500 text-sm leading-relaxed">
-              AIが問題を生成し、あなたの回答を採点します。
+              トレーニングモードを選んで、
               <br />
-              1回5分。毎日続けて思考力を鍛えよう。
+              構造化・言語化のスキルを鍛えよう。
             </p>
           </div>
 
-          <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 space-y-5">
-            <div>
-              <label className="block text-sm font-semibold text-gray-700 mb-2">
-                問題タイプ
-              </label>
-              <div className="grid grid-cols-3 gap-2">
-                {(
-                  [
-                    ["structuring", "構造化"],
-                    ["verbalization", "言語化"],
-                    ["random", "ランダム"],
-                  ] as [ProblemType, string][]
-                ).map(([val, label]) => (
-                  <button
-                    key={val}
-                    onClick={() => setType(val)}
-                    className={`py-2 rounded-xl text-sm font-medium transition-all ${
-                      type === val
-                        ? "bg-indigo-600 text-white shadow-sm"
-                        : "bg-gray-50 text-gray-600 hover:bg-gray-100"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
+          <button
+            onClick={() => setScreen("mode-select")}
+            className="w-full bg-white rounded-2xl shadow-sm border border-gray-100 p-6 text-left hover:shadow-md hover:border-indigo-200 transition-all group"
+          >
+            <div className="flex items-start gap-4">
+              <div className="text-3xl">🔍</div>
+              <div className="flex-1">
+                <h2 className="text-lg font-bold text-gray-900 group-hover:text-indigo-700 transition-colors">
+                  具体化トレーニング
+                </h2>
+                <p className="text-xs font-semibold text-indigo-600 mt-0.5">
+                  STEP 1 — 「思いつかない」をなくす
+                </p>
+                <p className="text-sm text-gray-500 mt-2 leading-relaxed">
+                  「なぜ？」「つまり？」「5W1H」で思考に
+                  <strong className="text-gray-700">深さ・高さ・広さ</strong>
+                  を持たせる
+                </p>
+                <div className="flex gap-2 mt-3">
+                  <span className="px-2 py-0.5 bg-indigo-50 text-indigo-600 text-xs rounded-full">
+                    5ラウンド
+                  </span>
+                  <span className="px-2 py-0.5 bg-violet-50 text-violet-600 text-xs rounded-full">
+                    3モード
+                  </span>
+                </div>
               </div>
-              <p className="mt-2 text-xs text-gray-400">
-                {type === "structuring" &&
-                  "テーマや課題を論理的に整理・分解する問題"}
-                {type === "verbalization" &&
-                  "概念や本質を端的に言葉にする問題"}
-                {type === "random" && "毎回ランダムに出題されます"}
-              </p>
+              <span className="text-gray-300 group-hover:text-indigo-400 text-xl transition-colors">
+                →
+              </span>
             </div>
+          </button>
 
-            <div>
-              <label className="block text-sm font-semibold text-gray-700 mb-2">
-                難易度
-              </label>
-              <div className="grid grid-cols-3 gap-2">
-                {(
-                  [
-                    ["easy", "やさしい"],
-                    ["medium", "ふつう"],
-                    ["hard", "むずかしい"],
-                  ] as [Difficulty, string][]
-                ).map(([val, label]) => (
-                  <button
-                    key={val}
-                    onClick={() => setDifficulty(val)}
-                    className={`py-2 rounded-xl text-sm font-medium transition-all ${
-                      difficulty === val
-                        ? "bg-indigo-600 text-white shadow-sm"
-                        : "bg-gray-50 text-gray-600 hover:bg-gray-100"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
+          <button
+            onClick={() => {
+              setMode("abstraction");
+              setScreen("mode-select");
+            }}
+            className="w-full bg-white rounded-2xl shadow-sm border border-gray-100 p-6 text-left hover:shadow-md hover:border-amber-200 transition-all group"
+          >
+            <div className="flex items-start gap-4">
+              <div className="text-3xl">🔗</div>
+              <div className="flex-1">
+                <h2 className="text-lg font-bold text-gray-900 group-hover:text-amber-700 transition-colors">
+                  抽象化トレーニング
+                </h2>
+                <p className="text-xs font-semibold text-amber-600 mt-0.5">
+                  STEP 2 — 「まとまらない」をなくす
+                </p>
+                <p className="text-sm text-gray-500 mt-2 leading-relaxed">
+                  無関係に見える概念の
+                  <strong className="text-gray-700">共通点を見つけて一言に</strong>
+                  まとめる力を鍛える
+                </p>
+                <div className="flex gap-2 mt-3">
+                  <span className="px-2 py-0.5 bg-amber-50 text-amber-600 text-xs rounded-full">
+                    1ラウンド
+                  </span>
+                  <span className="px-2 py-0.5 bg-orange-50 text-orange-600 text-xs rounded-full">
+                    抽象化力
+                  </span>
+                </div>
               </div>
+              <span className="text-gray-300 group-hover:text-amber-400 text-xl transition-colors">
+                →
+              </span>
+            </div>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // ---------- MODE SELECT ----------
+  if (screen === "mode-select") {
+    const isAbstraction = mode === "abstraction";
+
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-indigo-50 via-white to-violet-50 flex items-center justify-center px-4 py-12">
+        <div className="w-full max-w-md space-y-6">
+          <div className="text-center space-y-2">
+            <button
+              onClick={() => {
+                setMode("why-so");
+                setScreen("home");
+              }}
+              className="text-sm text-gray-400 hover:text-gray-600 transition-colors"
+            >
+              ← 戻る
+            </button>
+            <div className="text-5xl mb-3">
+              {isAbstraction ? "🔗" : "🔍"}
+            </div>
+            <h1 className="text-2xl font-bold text-gray-900">
+              {isAbstraction ? "抽象化トレーニング" : "具体化トレーニング"}
+            </h1>
+            <p className="text-gray-500 text-sm leading-relaxed">
+              {isAbstraction
+                ? "共通点を見つけて一言にまとめる力を鍛えよう"
+                : "トレーニングの種類を選んでください"}
+            </p>
+          </div>
+
+          {/* Sub-mode selection (only for concretization) */}
+          {!isAbstraction && (
+            <div className="space-y-3">
+              {(
+                [
+                  ["why-so", "🔍", "それはなぜ？", "深さを鍛える", "「なぜ？」を5回繰り返して理由を深掘り"],
+                  ["so-what", "🎯", "つまりどういうこと？", "高さを鍛える", "「つまり？」を5回繰り返して本質を捉える"],
+                  ["5w1h", "🌐", "5W1H", "広さを鍛える", "6つの角度から具体化して行動に落とし込む"],
+                ] as [GameMode, string, string, string, string][]
+              ).map(([val, emoji, label, skill, desc]) => (
+                <button
+                  key={val}
+                  onClick={() => setMode(val)}
+                  className={`w-full p-4 rounded-2xl border text-left transition-all ${
+                    mode === val
+                      ? "bg-indigo-50 border-indigo-300 shadow-sm"
+                      : "bg-white border-gray-100 hover:border-gray-200"
+                  }`}
+                >
+                  <div className="flex items-center gap-3">
+                    <span className="text-2xl">{emoji}</span>
+                    <div className="flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-gray-900">
+                          {label}
+                        </span>
+                        <span className="px-2 py-0.5 bg-gray-100 text-gray-500 text-xs rounded-full">
+                          {skill}
+                        </span>
+                      </div>
+                      <p className="text-sm text-gray-500 mt-0.5">{desc}</p>
+                    </div>
+                    {mode === val && (
+                      <span className="text-indigo-600 text-lg">✓</span>
+                    )}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Difficulty */}
+          <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6">
+            <label className="block text-sm font-semibold text-gray-700 mb-2">
+              難易度
+            </label>
+            <div className="grid grid-cols-3 gap-2">
+              {(
+                [
+                  ["easy", "やさしい"],
+                  ["medium", "ふつう"],
+                  ["hard", "むずかしい"],
+                ] as [Difficulty, string][]
+              ).map(([val, label]) => (
+                <button
+                  key={val}
+                  onClick={() => setDifficulty(val)}
+                  className={`py-2 rounded-xl text-sm font-medium transition-all ${
+                    difficulty === val
+                      ? "bg-indigo-600 text-white shadow-sm"
+                      : "bg-gray-50 text-gray-600 hover:bg-gray-100"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
           </div>
 
@@ -276,7 +488,9 @@ export default function App() {
           </button>
 
           <p className="text-center text-xs text-gray-400">
-            回答時間：5分 ／ 回答後にAIがフィードバック
+            {MODE_CONFIG[mode].totalRounds}ラウンド ／
+            {Math.floor(MODE_CONFIG[mode].duration / 60)}分 ／
+            回答後にAIがフィードバック
           </p>
         </div>
       </div>
@@ -284,20 +498,36 @@ export default function App() {
   }
 
   // ---------- GAME ----------
-  if (screen === "game" && problem) {
+  if (screen === "game" && session) {
+    const config = MODE_CONFIG[session.mode];
+
     return (
       <div className="min-h-screen bg-gradient-to-br from-indigo-50 via-white to-violet-50">
+        {/* Timer header */}
         <div className="sticky top-0 z-10 bg-white/80 backdrop-blur-md border-b border-gray-100 px-4 py-3">
           <div className="max-w-lg mx-auto flex items-center justify-between">
-            <span className="text-xs font-medium text-gray-500 uppercase tracking-wide">
-              残り時間
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-gray-500">
+                {config.emoji} {config.label}
+              </span>
+            </div>
             <span className={`text-3xl font-bold tabular-nums ${timerColor}`}>
               {minutes}:{seconds.toString().padStart(2, "0")}
             </span>
-            <span className="text-xs text-gray-400 w-16 text-right">
-              {Math.round(progress * 100)}%
-            </span>
+            <div className="flex items-center gap-1.5">
+              {Array.from({ length: session.totalRounds }).map((_, i) => (
+                <span
+                  key={i}
+                  className={`w-2.5 h-2.5 rounded-full transition-all ${
+                    i < session.currentRound
+                      ? "bg-indigo-600"
+                      : i === session.currentRound
+                        ? "bg-indigo-400 ring-2 ring-indigo-200"
+                        : "bg-gray-200"
+                  }`}
+                />
+              ))}
+            </div>
           </div>
           <div className="max-w-lg mx-auto mt-2 h-1.5 bg-gray-100 rounded-full overflow-hidden">
             <div
@@ -307,95 +537,108 @@ export default function App() {
           </div>
         </div>
 
-        <div className="max-w-lg mx-auto px-4 py-6 space-y-4">
-          <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-5">
-            <div className="flex items-center gap-2 mb-3">
-              <span className="px-2 py-0.5 bg-indigo-100 text-indigo-700 text-xs font-semibold rounded-full">
-                {problem.type}
-              </span>
-            </div>
-            <p className="text-gray-800 leading-relaxed text-[15px]">
-              {problem.problem}
-            </p>
-            {problem.tip && (
-              <div className="mt-3">
-                <button
-                  onClick={() => setShowTip(!showTip)}
-                  className="text-xs text-indigo-500 hover:text-indigo-700 font-medium"
-                >
-                  {showTip ? "▲ ヒントを隠す" : "▼ ヒントを見る"}
-                </button>
-                {showTip && (
-                  <p className="mt-2 text-sm text-gray-500 bg-indigo-50 rounded-xl px-3 py-2">
-                    💡 {problem.tip}
-                  </p>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-5">
-            <label className="block text-sm font-semibold text-gray-700 mb-2">
-              あなたの回答
-            </label>
-            <textarea
-              value={answer}
-              onChange={(e) => setAnswer(e.target.value)}
-              placeholder="ここに回答を入力してください..."
-              className="w-full h-48 p-3 bg-gray-50 rounded-xl text-[15px] text-gray-800 placeholder-gray-300 border border-gray-200 focus:outline-none focus:ring-2 focus:ring-indigo-400 focus:border-transparent resize-none leading-relaxed"
-            />
-            <div className="mt-1 text-right text-xs text-gray-400">
-              {answer.length} 文字
-            </div>
-          </div>
-
-          <button
-            onClick={handleSubmit}
-            disabled={!answer.trim()}
-            className="w-full py-4 bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-200 disabled:text-gray-400 active:scale-95 text-white font-semibold rounded-2xl shadow-md transition-all text-base"
-          >
-            回答を提出する ✓
-          </button>
-        </div>
+        {/* Game component */}
+        {session.mode === "why-so" && (
+          <WhySoGame
+            session={session}
+            onRoundSubmit={handleRoundSubmit}
+            onGameComplete={handleGameComplete}
+          />
+        )}
+        {session.mode === "so-what" && (
+          <SoWhatGame
+            session={session}
+            onRoundSubmit={handleRoundSubmit}
+            onGameComplete={handleGameComplete}
+          />
+        )}
+        {session.mode === "5w1h" && (
+          <FiveW1HGame
+            session={session}
+            onRoundSubmit={handleRoundSubmit}
+            onGameComplete={handleGameComplete}
+          />
+        )}
+        {session.mode === "abstraction" && (
+          <AbstractionGame
+            session={session}
+            onRoundSubmit={handleRoundSubmit}
+            onGameComplete={handleGameComplete}
+          />
+        )}
       </div>
     );
   }
 
   // ---------- FEEDBACK ----------
-  if (screen === "feedback" && result && problem) {
+  if (screen === "feedback" && result && session) {
+    const config = MODE_CONFIG[session.mode];
+
     return (
       <div className="min-h-screen bg-gradient-to-br from-indigo-50 via-white to-violet-50 px-4 py-8">
         <div className="max-w-lg mx-auto space-y-4">
+          {/* Score */}
           <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 text-center">
-            <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">
-              スコア
+            <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-1">
+              {config.emoji} {config.label}
+            </p>
+            <p className="text-xs text-gray-400 mb-3">
+              {config.skill}トレーニング
             </p>
             <ScoreBadge score={result.score} />
           </div>
 
-          <Section title="問題" emoji="📌">
-            <div className="flex items-center gap-2 mb-2">
-              <span className="px-2 py-0.5 bg-indigo-100 text-indigo-700 text-xs font-semibold rounded-full">
-                {problem.type}
-              </span>
-            </div>
+          {/* Topic */}
+          <Section title="テーマ" emoji="📌">
             <p className="text-gray-700 text-sm leading-relaxed">
-              {problem.problem}
+              {session.topic.topic}
             </p>
+            {session.topic.concepts && (
+              <div className="flex gap-2 mt-2 flex-wrap">
+                {session.topic.concepts.map((c, i) => (
+                  <span
+                    key={i}
+                    className="px-3 py-1 bg-amber-50 text-amber-700 text-sm font-medium rounded-full"
+                  >
+                    {c}
+                  </span>
+                ))}
+              </div>
+            )}
           </Section>
 
+          {/* Round-by-round review */}
           <Section title="あなたの回答" emoji="✏️">
-            <p className="text-gray-700 text-sm leading-relaxed whitespace-pre-wrap">
-              {answer || "（未回答）"}
-            </p>
+            <div className="space-y-3">
+              {session.rounds.map((round, i) => (
+                <div
+                  key={i}
+                  className={`${i > 0 ? "pt-3 border-t border-gray-100" : ""}`}
+                >
+                  <p className="text-xs font-semibold text-indigo-600 mb-1">
+                    ラウンド {i + 1}: {round.prompt.split("\n")[0]}
+                  </p>
+                  <p className="text-sm text-gray-700 leading-relaxed whitespace-pre-wrap">
+                    {round.answer}
+                  </p>
+                  {result.roundComments && result.roundComments[i] && (
+                    <p className="text-xs text-gray-500 mt-1 bg-gray-50 rounded-lg px-3 py-2">
+                      💬 {result.roundComments[i]}
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
           </Section>
 
+          {/* Model answer */}
           <Section title="模範回答" emoji="💡">
             <p className="text-gray-700 text-sm leading-relaxed whitespace-pre-wrap">
               {result.modelAnswer}
             </p>
           </Section>
 
+          {/* Feedback */}
           <Section title="フィードバック" emoji="📊">
             {result.strengths.length > 0 && (
               <div className="mb-3">
@@ -408,7 +651,9 @@ export default function App() {
                       key={i}
                       className="text-sm text-gray-700 flex items-start gap-2"
                     >
-                      <span className="text-emerald-500 mt-0.5 shrink-0">•</span>
+                      <span className="text-emerald-500 mt-0.5 shrink-0">
+                        •
+                      </span>
                       {s}
                     </li>
                   ))}
@@ -426,7 +671,9 @@ export default function App() {
                       key={i}
                       className="text-sm text-gray-700 flex items-start gap-2"
                     >
-                      <span className="text-amber-500 mt-0.5 shrink-0">•</span>
+                      <span className="text-amber-500 mt-0.5 shrink-0">
+                        •
+                      </span>
                       {s}
                     </li>
                   ))}
@@ -443,6 +690,7 @@ export default function App() {
             </div>
           </Section>
 
+          {/* Actions */}
           <div className="space-y-3 pb-4">
             <button
               onClick={doGenerate}
@@ -451,10 +699,16 @@ export default function App() {
               もう一度やる →
             </button>
             <button
-              onClick={() => setScreen("home")}
+              onClick={() => setScreen("mode-select")}
               className="w-full py-3 bg-white hover:bg-gray-50 active:scale-95 text-gray-600 font-medium rounded-2xl border border-gray-200 transition-all text-sm"
             >
-              設定を変えて始める
+              モードを変えて始める
+            </button>
+            <button
+              onClick={() => setScreen("home")}
+              className="w-full py-3 text-gray-400 hover:text-gray-600 text-sm transition-colors"
+            >
+              ホームに戻る
             </button>
           </div>
         </div>
